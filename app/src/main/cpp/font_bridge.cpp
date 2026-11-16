@@ -203,7 +203,7 @@ extern "C" __attribute__((visibility("default"), used)) Loaded native_init(const
     return nullptr;
 }
 extern "C" JNIEXPORT jboolean JNICALL
-Java_dev_rikumi_flymemod_NativeFontHooks_configure(JNIEnv* env, jclass, jobjectArray paths, jintArray descriptors) {
+Java_com_smice_flymemod_NativeFontHooks_configure(JNIEnv* env, jclass, jobjectArray paths, jintArray descriptors) {
     if (!installed) return false;
     jsize count = env->GetArrayLength(paths);
     if (count < 1 || count > 128 || env->GetArrayLength(descriptors) != count) return false;

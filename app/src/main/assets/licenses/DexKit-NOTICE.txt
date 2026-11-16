@@ -1,0 +1,7 @@
+DexKit 2.0.7
+Copyright (C) LuckyPray and DexKit contributors
+https://github.com/LuckyPray/DexKit
+
+DexKit 2.0.7 is distributed under the GNU Lesser General Public License
+version 3.0 and the Apache License version 2.0, as declared by its Maven
+artifact metadata. Copies of both licenses accompany this notice.

@@ -40,4 +40,7 @@ __pycache__/
 !/docs/releases/*.md
 /scripts/*
 !/scripts/verify-apk-signature.py
+!/scripts/check-stacked-recents-geometry.py
+!/scripts/check-theme-trial-mix.py
+!/app/src/main/assets/licenses/*.txt
 !/README.md

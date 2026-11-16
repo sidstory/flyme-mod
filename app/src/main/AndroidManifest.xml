@@ -7,13 +7,13 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
-    <permission android:name="dev.rikumi.flymemod.permission.CONTROL_GOOGLE_SERVICE"
+    <permission android:name="com.smice.flymemod.permission.CONTROL_GOOGLE_SERVICE"
         android:protectionLevel="signature" />
-    <uses-permission android:name="dev.rikumi.flymemod.permission.CONTROL_GOOGLE_SERVICE" />
+    <uses-permission android:name="com.smice.flymemod.permission.CONTROL_GOOGLE_SERVICE" />
 
-    <permission android:name="dev.rikumi.flymemod.permission.CONTROL_NETWORK_TILES"
+    <permission android:name="com.smice.flymemod.permission.CONTROL_NETWORK_TILES"
         android:protectionLevel="signature" />
-    <uses-permission android:name="dev.rikumi.flymemod.permission.CONTROL_NETWORK_TILES" />
+    <uses-permission android:name="com.smice.flymemod.permission.CONTROL_NETWORK_TILES" />
 
     <queries>
         <intent>
@@ -131,13 +131,13 @@
 
         <provider
             android:name=".SettingsProvider"
-            android:authorities="dev.rikumi.flymemod.settings"
+            android:authorities="com.smice.flymemod.settings"
             android:directBootAware="true"
             android:exported="true" />
 
         <provider
             android:name=".SystemIconPackProvider"
-            android:authorities="dev.rikumi.flymemod.icons"
+            android:authorities="com.smice.flymemod.icons"
             android:exported="true" />
         <receiver android:name=".SystemIconPackPackages" android:exported="false">
             <intent-filter>
