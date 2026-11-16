@@ -255,6 +255,8 @@ public final class ModuleSettings {
     public static final String STORE_DETAIL_HIDE_TOPICS = "store_detail_hide_topics";
     public static final String STORE_EMPTY_APPLICATION_PAGE = "store_empty_application_page";
     public static final String INSTALLER_SKIP_WARNINGS = "installer_skip_warnings";
+    public static final String INSTALLER_DISABLE_APP_CHECK = "installer_disable_app_check";
+    public static final String BROWSER_BLOCK_SENSITIVE_UPLOAD = "browser_block_sensitive_upload";
     public static final String BLOCK_WEATHER_ADS = "block_weather_ads";
     public static final String WEATHER_DARK_BACKGROUND = "weather_dark_background";
     public static final int BLUR_DEFAULT = 15;

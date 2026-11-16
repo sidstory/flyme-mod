@@ -10,8 +10,10 @@ final class StackedRecentsTiming {
     static long entryDuration(AnimatorSet nativeAnimation) {
 
         long duration = nativeAnimation == null ? OVERVIEW_ENTRY_MS : nativeAnimation.getTotalDuration();
-        if (duration < 0L) duration = OVERVIEW_ENTRY_MS;
-        return Math.round(duration * DURATION_FACTOR);
+        if (duration <= 0L) duration = OVERVIEW_ENTRY_MS;
+        // Some launcher builds report an empty/very short AnimatorSet here.
+        // Do not let that turn the deck transition into a single-frame jump.
+        return Math.max(320L, Math.min(560L, Math.round(duration * DURATION_FACTOR)));
     }
 
     static long settleDuration() { return Math.round(200L * DURATION_FACTOR); }

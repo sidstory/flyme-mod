@@ -429,7 +429,22 @@ public final class XposedInit extends XposedModule {
             }
             return;
         }
+        if ("com.android.browser".equals(packageName)) {
+            try {
+                new BrowserPrivacyHooks((message, error) -> log(Log.ERROR, "FlymeMod", message, error)).install(loader,
+                        (name, method, hooker, parameters) -> install(loader, name, method, hooker, parameters));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                log(Log.ERROR, "FlymeMod", "Cannot resolve Flyme browser privacy hooks", error);
+            }
+            return;
+        }
         if ("com.android.packageinstaller".equals(packageName)) {
+            try {
+                new InstallerPrivacyHooks((message, error) -> log(Log.ERROR, "FlymeMod", message, error)).install(loader,
+                        (name, method, hooker, parameters) -> install(loader, name, method, hooker, parameters));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                log(Log.ERROR, "FlymeMod", "Cannot resolve Flyme installer privacy hooks", error);
+            }
             try {
                 new InstallerHooks((message, error) -> log(Log.ERROR, "FlymeMod", message, error)).install(loader,
                         (name, method, hooker, parameters) -> install(loader, name, method, hooker, parameters));

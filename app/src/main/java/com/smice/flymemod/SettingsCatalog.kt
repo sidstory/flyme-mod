@@ -322,6 +322,12 @@ internal val SETTINGS_GROUPS: Map<String, List<SettingsGroup>> = mapOf(
         )),
         SettingsGroup("应用安装器", listOf(
             SwitchItem(ModuleSettings.INSTALLER_SKIP_WARNINGS, "跳过安装警告"),
+            SwitchItem(ModuleSettings.INSTALLER_DISABLE_APP_CHECK, "去除应用检测",
+                "停用安装器联网检测、安全扫描及应用信息上报，不影响系统签名验证。开启后不再提供相关风险提示；重启应用安装器后生效。"),
+        )),
+        SettingsGroup("浏览器", listOf(
+            SwitchItem(ModuleSettings.BROWSER_BLOCK_SENSITIVE_UPLOAD, "禁止敏感信息上传",
+                "拦截自带浏览器的网址、搜索及阅读行为统计上报，不拦截网页自身请求或主动举报。更改后重启浏览器生效。"),
         )),
     ),
     "storage" to listOf(

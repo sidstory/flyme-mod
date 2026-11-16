@@ -7,6 +7,8 @@ reference-apks/*.apk
 reference-apks/**/*.apk
 reference-apks/**/*.jar
 
+scripts/
+
 /signing.properties
 /signing/*.keystore
 /signing/*.jks
@@ -38,9 +40,14 @@ __pycache__/
 /docs/*
 !/docs/releases/
 !/docs/releases/*.md
+!/docs/installer-app-check.md
+!/docs/browser-sensitive-upload.md
 /scripts/*
 !/scripts/verify-apk-signature.py
 !/scripts/check-stacked-recents-geometry.py
+!/scripts/check-icon-contour.py
+!/scripts/check-installer-privacy.py
+!/scripts/check-browser-privacy.py
 !/scripts/check-theme-trial-mix.py
 !/app/src/main/assets/licenses/*.txt
 !/README.md

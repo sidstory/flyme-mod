@@ -49,6 +49,7 @@ final class LauncherContourRenderer {
         if (shadedMask != mask || shadedGeneration != mask.getGenerationId()
                 || shadedWidth != bounds.width() || shadedHeight != bounds.height()) {
             BitmapShader silhouette = new BitmapShader(mask, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            silhouette.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
             Matrix scale = new Matrix();
             scale.setScale(bounds.width()/mask.getWidth(), bounds.height()/mask.getHeight());
             silhouette.setLocalMatrix(scale);
@@ -83,6 +84,7 @@ final class LauncherContourRenderer {
             if(changed) {
                 inputMask=mask; inputGeneration=mask.getGenerationId();
                 maskInput=new BitmapShader(mask,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);
+                maskInput.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
             }
             if(changed || inputWidth!=bounds.width() || inputHeight!=bounds.height()) {
                 inputWidth=bounds.width(); inputHeight=bounds.height();
@@ -146,13 +148,16 @@ final class LauncherContourRenderer {
         float stroke = 2f * view.getResources().getDisplayMetrics().density;
 
         if (pathCache.matches(path,width,height,stroke)) return pathMask;
-        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        Canvas mask = new Canvas(bitmap); mask.clipPath(path);
+        // Rasterise small vector masks above display resolution, including the
+        // clip edge, so dragged icons do not switch back to a stair-stepped rim.
+        int sample = Math.max(width, height) <= 512 ? 2 : 1;
+        Bitmap bitmap = Bitmap.createBitmap(width * sample, height * sample, Bitmap.Config.ARGB_8888);
+        Canvas mask = new Canvas(bitmap); mask.scale(sample, sample); mask.clipPath(path);
         Paint coverage = new Paint(Paint.ANTI_ALIAS_FLAG);
         coverage.setColor(Color.RED); mask.drawPath(path, coverage);
         Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG); maskPaint.setStyle(Paint.Style.STROKE);
         // Same inward-distance mask encoding as ColorOsMaterialHooks. AGSL determines the light.
-        for (float distance = stroke; distance > 0f; distance -= .5f) {
+        for (float distance = stroke; distance > 0f; distance -= .25f) {
             maskPaint.setColor(Color.argb(255, Math.round(255f*Math.min(1f, distance/stroke)), 0, 0));
             maskPaint.setStrokeWidth(distance*2f); mask.drawPath(path, maskPaint);
         }

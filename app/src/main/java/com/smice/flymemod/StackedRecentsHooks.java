@@ -193,6 +193,7 @@ final class StackedRecentsHooks {
                 if (animator != null) animator.cancel();
                 pressAnimator.set(task, null);
                 if (method.equals("scaleDown")) updateDragging.invoke(parent, task);
+                animatePress(parent, task, method.equals("scaleDown"));
                 return null;
             }, method.equals("scaleUp") ? new Class<?>[]{boolean.class} : new Class<?>[0]);
         }
@@ -488,8 +489,8 @@ final class StackedRecentsHooks {
                 float nativeScale = (Float) chain.getArg(0);
                 float desired = handoff ? (horizontal ? card.renderScaleX : card.renderScaleY) : !entering
                         ? nativeScale * (horizontal ? card.factorX : card.factorY) : horizontal
-                        ? pose.scaleX + (pose.targetScaleX - pose.scaleX) * state.entryProgress
-                        : pose.scaleY + (pose.targetScaleY - pose.scaleY) * state.entryProgress;
+                        ? pose.scaleX + (pose.targetScaleX - pose.scaleX) * entryProgress(state, pose)
+                        : pose.scaleY + (pose.targetScaleY - pose.scaleY) * entryProgress(state, pose);
                 if (pose != null) {
                     if (horizontal) pose.nativeScaleX = nativeScale;
                     else pose.nativeScaleY = nativeScale;
@@ -555,8 +556,8 @@ final class StackedRecentsHooks {
                         EntryPose pose = state == null ? null : state.entryPoses.get(view);
                         if (pose != null && !state.entryFinished) {
                             card.scaleX = pose.nativeScaleX; card.scaleY = pose.nativeScaleY;
-                            float desiredX = pose.scaleX + (pose.targetScaleX - pose.scaleX) * state.entryProgress;
-                            float desiredY = pose.scaleY + (pose.targetScaleY - pose.scaleY) * state.entryProgress;
+                             float desiredX = pose.scaleX + (pose.targetScaleX - pose.scaleX) * entryProgress(state, pose);
+                             float desiredY = pose.scaleY + (pose.targetScaleY - pose.scaleY) * entryProgress(state, pose);
                             card.factorX = card.scaleX == 0f ? 1f : desiredX / card.scaleX;
                             card.factorY = card.scaleY == 0f ? 1f : desiredY / card.scaleY;
                             writeScale(view, card, desiredX, desiredY);
@@ -757,8 +758,9 @@ final class StackedRecentsHooks {
             // TaskView's outline need not match its snapshot. Draw an explicit soft
             // silhouette outside the snapshot, including full-brightness right cards.
             canvas.clipOutPath(card.shadowPath);
-            // Two screen pixels horizontally, independent of density and card scale.
-            float horizontalPixel = 2f / Math.max(.001f, Math.abs(child.getScaleX()));
+            // A density-correct contact shadow must survive downscaled snapshots;
+            // the old two-physical-pixel rim disappeared on high-density displays.
+            float horizontalPixel = 5f * density / Math.max(.001f, Math.abs(child.getScaleX()));
             // Rounded silhouettes rather than a rectangular X clip: the latter cuts
             // off the shadow around the corners. Filled shapes stay within the spread.
             card.shadowPaint.setStyle(Paint.Style.FILL);
@@ -770,7 +772,7 @@ final class StackedRecentsHooks {
                 card.shadowRect.set(card.shadowBounds);
                 card.shadowRect.inset(-spreadX, -spreadY);
                 card.shadowPaint.setColor(android.graphics.Color.argb(
-                        Math.round((1.2f - .6f * progress) * card.edgeShadowStrength
+                         Math.round((2.4f - 1.2f * progress) * card.edgeShadowStrength
                                 * strength * child.getAlpha()), 0, 0, 0));
                 canvas.drawRoundRect(card.shadowRect, radius + spreadX, radius + spreadY, card.shadowPaint);
             }
@@ -841,7 +843,7 @@ final class StackedRecentsHooks {
     }
 
     private void writeEntryPose(ViewGroup parent, View task, Card card, State state, EntryPose pose) {
-        float progress = state.entryProgress;
+        float progress = entryProgress(state, pose);
         float targetX = state.horizontal ? pose.targetCenter : pose.targetCrossCenter;
         float targetY = state.horizontal ? pose.targetCrossCenter : pose.targetCenter;
         writeCenteredPose(parent, task, card,
@@ -849,6 +851,38 @@ final class StackedRecentsHooks {
                 pose.y + (targetY - pose.y) * progress,
                 pose.scaleX + (pose.targetScaleX - pose.scaleX) * progress,
                 pose.scaleY + (pose.targetScaleY - pose.scaleY) * progress);
+    }
+
+    private static float entryProgress(State state, EntryPose pose) {
+        return StackedRecentsGeometry.entryProgress(state.entryProgress, pose.distance);
+    }
+
+    private void animatePress(ViewGroup parent, View task, boolean down) {
+        Card card = cards.get(task);
+        if (card == null) return;
+        if (card.pressAnimation != null) card.pressAnimation.cancel();
+        ValueAnimator animation = ValueAnimator.ofFloat(card.pressScale, down ? .975f : 1f);
+        card.pressAnimation = animation;
+        animation.setDuration(down ? 120L : 220L);
+        animation.setInterpolator(new DecelerateInterpolator(1.5f));
+        WeakReference<ViewGroup> owner = new WeakReference<>(parent);
+        WeakReference<View> target = new WeakReference<>(task);
+        animation.addUpdateListener(frame -> {
+            ViewGroup group = owner.get();
+            View child = target.get();
+            if (group == null || child == null || cards.get(child) != card || !enabled.getAsBoolean()) {
+                frame.cancel();
+                return;
+            }
+            card.pressScale = (Float) frame.getAnimatedValue();
+            try {
+                if (!active(group)) { frame.cancel(); return; }
+                render(group); dispatchScroll.invoke(group);
+            }
+            catch (ReflectiveOperationException error) { log.accept("Cannot animate recents card press", error); }
+            group.invalidate();
+        });
+        animation.start();
     }
 
     private void writeCenteredPose(ViewGroup parent, View task, Card card,
@@ -974,6 +1008,7 @@ final class StackedRecentsHooks {
 
             int index = ((ViewGroup) view).indexOfChild(child);
             float distance = ((Integer) scrollForPage.invoke(view, index) - state.entryTargetScroll) / Math.max(1, step);
+            pose.distance = distance;
             pose.targetCenter = anchor + StackedRecentsGeometry.offset(distance, size, anchor, 24f * density);
             pose.targetCrossCenter = horizontal
                     ? child.getTop() - view.getScrollY() + translationY + child.getHeight() * .5f
@@ -1240,10 +1275,10 @@ final class StackedRecentsHooks {
             if (dismiss != null) distance = dismiss.start + (dismiss.end - dismiss.start) * state.dismissProgress;
             boolean entering = pose != null && !state.entryFinished;
             float rightDepth = Math.max(0f, Math.min(1f, distance));
-            card.edgeShadowStrength = 1f + .25f * rightDepth * rightDepth * (3f - 2f * rightDepth);
+            card.edgeShadowStrength = 1f + .65f * rightDepth * rightDepth * (3f - 2f * rightDepth);
             StackedRecentsGeometry.Projection projection = card.projection;
             if (!entering) projection.update(distance, size, anchor, 24f * density);
-            float stackScale = entering ? 1f : projection.scale;
+            float stackScale = (entering ? 1f : projection.scale) * card.pressScale;
             float target = entering ? pose.targetCenter
                     : anchor + projection.offset;
             float projectedScale = baseScale * stackScale;
@@ -1274,8 +1309,8 @@ final class StackedRecentsHooks {
             float scaleY = StackedRecentsGeometry.entryScale(card.scaleY,
                     pose == null ? card.scaleY : pose.scaleY, stackScale, state.entryProgress, fullscreenStrength);
             if (pose != null && !state.entryFinished) {
-                scaleX = pose.scaleX + (pose.targetScaleX - pose.scaleX) * state.entryProgress;
-                scaleY = pose.scaleY + (pose.targetScaleY - pose.scaleY) * state.entryProgress;
+                scaleX = pose.scaleX + (pose.targetScaleX - pose.scaleX) * entryProgress(state, pose);
+                scaleY = pose.scaleY + (pose.targetScaleY - pose.scaleY) * entryProgress(state, pose);
             }
             card.factorX = card.scaleX == 0f ? 1f : scaleX / card.scaleX;
             card.factorY = card.scaleY == 0f ? 1f : scaleY / card.scaleY;
@@ -1434,6 +1469,7 @@ final class StackedRecentsHooks {
     private void restoreCards(State state) {
         for (Card card : state.items) {
             View view = card.view.get();
+            if (card.pressAnimation != null) card.pressAnimation.cancel();
             if (view == null) continue;
             writeTranslation(view, card, true, card.translationX);
             writeTranslation(view, card, false, card.translationY);
@@ -1484,6 +1520,7 @@ final class StackedRecentsHooks {
         final float scaleX, scaleY, alpha;
         float targetCenter, targetCrossCenter, targetScaleX, targetScaleY, targetAlpha, nativeScaleX, nativeScaleY;
         float titleAlpha = Float.NaN;
+        float distance;
         EntryPose(float x, float y, float scaleX, float scaleY) {
             this(x, y, scaleX, scaleY, 1f);
         }
@@ -1522,6 +1559,8 @@ final class StackedRecentsHooks {
         float renderCenterX, renderCenterY;
         float offsetX, offsetY, crossCenterShift, factorX = 1f, factorY = 1f, opacity = 1f;
         float edgeShadowStrength = 1f;
+        float pressScale = 1f;
+        ValueAnimator pressAnimation;
         int blur, dim;
         boolean hidden, writingScale, writingZ, writingTranslation, hasRenderedCenter;
         long translationRevision, scaleRevision;

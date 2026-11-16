@@ -82,7 +82,7 @@ private val CATEGORY_GROUPS: List<List<Category>> = listOf(
     listOf(
         Category("system_cleanup", "系统净化", R.drawable.ic_coloros_category_tune, SettingsHomeColors.orangeForeground, true),
         Category("system_fonts", "系统字体", R.drawable.ic_coloros_category_translate, SettingsHomeColors.orangeForeground, true),
-        Category("theme_unlimited", "主题和谐", R.drawable.ic_flyme_home_apps, SettingsHomeColors.yellowForeground),
+        Category("theme_unlimited", "主题和谐", R.drawable.ic_coloros_category_grid_view, SettingsHomeColors.yellowForeground, true),
         Category("hidden_notifications", "隐藏通知", R.drawable.ic_coloros_category_hide, SettingsHomeColors.redForeground, true),
         Category("storage", "杂项设置", R.drawable.ic_coloros_category_settings, SettingsHomeColors.redForeground, true),
     ),
