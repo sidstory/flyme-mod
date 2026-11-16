@@ -2,6 +2,15 @@ package com.smice.flymemod;
 
 import android.graphics.Rect;
 import android.graphics.RuntimeShader;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.view.View;
+import android.view.WindowManager;
+import android.view.SurfaceControl;
+import android.hardware.SyncFence;
+import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import android.os.Parcel;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,6 +24,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 final class TileBackdropBatch {
     static final int MAX_TILES = 24;
@@ -24,18 +34,354 @@ final class TileBackdropBatch {
     private final Method createEffect, createDrawable, writeUniforms;
     private final Class<?> regionClass;
     private final Set<Long> tileIds;
-    private final Map<Object, WeakReference<Batch>> batches = new WeakHashMap<>();
-    private final Map<Object, Boolean> failedRoots = new WeakHashMap<>();
     private final Map<Object, Tile> tiles = new WeakHashMap<>();
     private final Consumer<String> trace;
     private final BiConsumer<String, Throwable> log;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService compiler = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "FlymeMod-shader-warmup"); thread.setDaemon(true); return thread;
+    });
+    private final Map<Object, Warmup> warmups = new WeakHashMap<>();
+    private final ShaderWarmupCache<CompiledProgram> programs = new ShaderWarmupCache<>();
+    private BooleanSupplier requested = () -> false;
+    private Object settingsKey;
+    private int nightMode = -1;
+
+    synchronized void settingsChanged(Object settingsKey) {
+        this.settingsKey = settingsKey;
+        invalidateChangedSettings();
+    }
+
+    private void invalidateChangedSettings() {
+        if (!programs.updateSettings(java.util.Arrays.asList(settingsKey, nightMode))) return;
+        for (Warmup warmup : warmups.values()) {
+            restoreNative(warmup);
+            warmup.gate.invalidate(); warmup.phase = Phase.WAITING_IDLE;
+            warmup.prepared = null; warmup.batch = null;
+            schedule(warmup);
+        }
+        trace.accept("Backdrop compiled-shader cache invalidated by settings change");
+    }
+
+    void setRequested(BooleanSupplier requested) { this.requested = requested; }
+
+    private final Method surfaceControl, setRegions, completed, presentFence, latchTime, applyOnDraw;
+    private Runnable refresh = () -> {};
+    private long quietUntil;
+    private boolean touching;
+    private WeakReference<Object> panelOwner = new WeakReference<>(null);
+    private final Field expandedFraction;
+    private final Method barState;
+    private float centerFraction;
+
+    void setRefresh(Runnable refresh) { this.refresh = refresh; }
+
+    void install(SignalHooks.Installer installer) {
+        installer.hook("android.view.ViewRootImpl", "setView", chain -> {
+            Object result = chain.proceed();
+            WindowManager.LayoutParams params = (WindowManager.LayoutParams) chain.getArg(1);
+            if (params.type == WindowManager.LayoutParams.TYPE_STATUS_BAR
+                    || "StatusBar".contentEquals(params.getTitle())
+                    || chain.getArg(0).getClass().getSimpleName().equals("StatusBarWindowView")) {
+                Object root = chain.getThisObject();
+                observe(root, (View) chain.getArg(0));
+                synchronized (TileBackdropBatch.this) {
+                    Warmup host = warmups.get(root);
+                    if (host != null) host.prewarmHost = true;
+                    trace.accept("Backdrop idle warmup host discovered: " + params.getTitle());
+                }
+            }
+            return result;
+        }, View.class, WindowManager.LayoutParams.class, View.class, int.class);
+        installer.hook("com.android.systemui.shade.NotificationPanelViewController", "onFinishInflate", chain -> {
+            Object result = chain.proceed();
+            panelOwner = new WeakReference<>(chain.getThisObject());
+            return result;
+        });
+        installer.hook("com.flyme.systemui.controlcenter.phone.CenterController", "setExpandedFraction", chain -> {
+            centerFraction = (Float) chain.getArg(0);
+            return chain.proceed();
+        }, float.class);
+        installer.hook("com.android.systemui.shade.NotificationShadeWindowView", "dispatchTouchEvent", chain -> {
+            int action = ((android.view.MotionEvent) chain.getArg(0)).getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) touching = true;
+            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) touching = false;
+            quietUntil = android.os.SystemClock.uptimeMillis() + 1000;
+            return chain.proceed();
+        }, android.view.MotionEvent.class);
+
+    }
+
+    synchronized void observe(Object root, View view) {
+        int nextNight = view.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        if (nightMode != nextNight) { nightMode = nextNight; invalidateChangedSettings(); }
+        Warmup warmup = warmups.get(root);
+        if (warmup == null) {
+            warmup = new Warmup(root, view);
+            warmups.put(root, warmup);
+            Warmup observed = warmup;
+            view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override public void onViewAttachedToWindow(View view) {}
+                @Override public void onViewDetachedFromWindow(View view) {
+                    synchronized (TileBackdropBatch.this) {
+                        Object owner = observed.root.get();
+                        if (owner != null) warmups.remove(owner);
+                        observed.gate.invalidate(); observed.phase = Phase.FAILED;
+                        clearPatch(observed);
+                        observed.prepared = null; observed.batch = null;
+                    }
+                    view.removeOnAttachStateChangeListener(this);
+                }
+            });
+        }
+        adopt(root, warmup);
+        schedule(warmup);
+        for (Warmup host : warmups.values()) if (host.prewarmHost) schedule(host);
+    }
+
+    synchronized void refreshWarmups() {
+        for (Map.Entry<Object, Warmup> entry : warmups.entrySet()) {
+            adopt(entry.getKey(), entry.getValue());
+            schedule(entry.getValue());
+        }
+    }
+
+    private void adopt(Object root, Warmup warmup) {
+        if (warmup.phase == Phase.READY || warmup.phase == Phase.PREPARING || warmup.phase == Phase.PRESENTING) return;
+        CompiledProgram program = programs.find(warmup.capacity);
+        if (program == null) return;
+        warmup.ticket = warmup.gate.begin();
+        try {
+            Batch batch = new Batch(createDrawable.invoke(root, program.shaderId), program.capacity);
+            warmup.prepared = null;
+            warmup.baseId = program.baseId; warmup.mediaId = program.mediaId;
+            warmup.batch = batch;
+            warmup.gate.presented(warmup.ticket);
+            warmup.phase = Phase.READY;
+            trace.accept("Backdrop window reused idle-compiled GPU shader: capacity=" + program.capacity);
+        } catch (ReflectiveOperationException | RuntimeException error) { fail(warmup, error); }
+    }
+
+    private static final class CompiledProgram {
+        final int capacity;
+        final long shaderId, baseId, mediaId;
+        CompiledProgram(Batch batch, Warmup warmup) {
+            capacity = batch.capacity; shaderId = batch.shaderId;
+            baseId = warmup.baseId; mediaId = warmup.mediaId;
+        }
+    }
+
+    private boolean windowIdle() {
+        Object panel = panelOwner.get();
+        if (panel == null) return false;
+        try {
+            return ShaderWarmupGate.windowIdle((Integer) barState.invoke(panel), expandedFraction.getFloat(panel), centerFraction);
+        } catch (ReflectiveOperationException error) {
+            return false;
+        }
+    }
+
+    private static boolean usable(View view) {
+        return view.isAttachedToWindow() && view.isShown() && view.getWindowVisibility() == View.VISIBLE
+                && view.isHardwareAccelerated() && view.getWidth() > 4 && view.getHeight() > 16 && view.getAlpha() > 0f;
+    }
+
+    private void schedule(Warmup warmup) {
+        if (!requested.getAsBoolean() || warmup.prepared != null || warmup.scheduled || warmup.phase == Phase.PREPARING || warmup.phase == Phase.PRESENTING || warmup.phase == Phase.READY || warmup.phase == Phase.FAILED) return;
+        warmup.scheduled = true;
+        main.postDelayed(() -> Looper.myQueue().addIdleHandler(() -> {
+            warmup.scheduled = false;
+            View view = warmup.view.get();
+            Object root = warmup.root.get();
+            if (!requested.getAsBoolean() || warmup.phase != Phase.WAITING_IDLE || view == null || root == null || !view.isAttachedToWindow()) return false;
+            if (!ShaderWarmupGate.canCompile(usable(view) && windowIdle(), touching, android.os.SystemClock.uptimeMillis(), quietUntil)) {
+                String reason = "visible=" + usable(view) + ", windowIdle=" + windowIdle() + ", touching=" + touching;
+                if (!reason.equals(warmup.waitingReason)) {
+                    warmup.waitingReason = reason;
+                    trace.accept("Backdrop warmup waiting: " + reason);
+                }
+                schedule(warmup); return false;
+            }
+            warmup.waitingReason = null;
+            warmup.ticket = warmup.gate.begin();
+            long ticket = warmup.ticket, revision = programs.generation();
+            int capacity = warmup.capacity;
+            warmup.phase = Phase.PREPARING;
+            trace.accept("Backdrop idle shader preparation started: capacity=" + warmup.capacity);
+            compiler.execute(() -> {
+                try {
+                    String source = shader(capacity);
+                    new RuntimeShader(source);
+                    if (warmup.baseId == 0) {
+                        warmup.baseId = (Long) createEffect.invoke(root, TileBackdropHooks.SHADER);
+                        warmup.mediaId = (Long) createEffect.invoke(root, TileBackdropHooks.MEDIA_SHADER);
+                        tileIds.add(warmup.baseId); tileIds.add(warmup.mediaId);
+                    }
+                    long shaderId = (Long) createEffect.invoke(root, source);
+                    if (shaderId == 0 || warmup.baseId == 0 || warmup.mediaId == 0)
+                        throw new IllegalStateException("Flyme rejected idle backdrop shader");
+                    Batch batch = new Batch(createDrawable.invoke(root, shaderId), capacity);
+                    main.post(() -> submit(warmup, batch, ticket, revision));
+                } catch (ReflectiveOperationException | RuntimeException error) { fail(warmup, error, ticket); }
+            });
+            return false;
+        }), 1000);
+    }
+
+    private void submit(Warmup warmup, Batch batch, long ticket, long revision) {
+        View view = warmup.view.get(); Object root = warmup.root.get();
+        if (!warmup.gate.current(ticket) || !programs.current(revision)
+                || warmup.phase == Phase.FAILED || view == null || root == null) return;
+        if (!ShaderWarmupGate.canCompile(usable(view) && windowIdle(), touching, android.os.SystemClock.uptimeMillis(), quietUntil)) {
+            // Keep registration off the input path, even if input arrived during CPU preparation.
+            warmup.prepared = batch; warmup.phase = Phase.WAITING_IDLE;
+            main.postDelayed(() -> Looper.myQueue().addIdleHandler(() -> {
+                if (warmup.prepared == batch) submit(warmup, batch, ticket, revision);
+                return false;
+            }), 1000);
+            return;
+        }
+        try {
+            warmup.prepared = null;
+            int x = Math.max(1, view.getWidth() / 4), y = Math.min(8, Math.max(0, view.getHeight() - 1));
+            batch.bounds.set(x, y, x + 1, y + 1);
+            System.arraycopy(new float[]{x, y, x + 1, y + 1}, 0, batch.values[0][0], 0, 4);
+            // The native drawable's uniform maps retain the original arrays.
+            System.arraycopy(new float[]{x, y, x + 1, y + 1}, 0, batch.groupBounds[0], 0, 4);
+            batch.values[0][1][2] = batch.values[0][1][3] = 1f;
+            batch.values[0][5][2] = .001f; batch.values[0][5][3] = .1f;
+            batch.values[0][6][2] = batch.values[0][6][3] = 1f;
+            batch.values[0][8][3] = .5f;
+            batch.scalars.put("tileCount", 1f);
+            batch.scalars.put("maximumSaturation", .5f); batch.scalars.put("maximumBrightnessBoost", .1f);
+            Parcel packet = (Parcel) uniforms.get(batch.region); packet.setDataSize(0); packet.setDataPosition(0);
+            writeUniforms.invoke(batch.region, batch.drawable);
+            warmup.batch = batch; warmup.phase = Phase.PRESENTING;
+            trace.accept("Backdrop idle GPU warmup queued for actual draw: capacity=" + batch.capacity);
+            SurfaceControl surface = (SurfaceControl) surfaceControl.invoke(root);
+            if (surface == null || !surface.isValid()) { warmup.phase = Phase.WAITING_IDLE; schedule(warmup); return; }
+            Object[] regions = append(warmup.nativeRegions, batch.region);
+            // Changing an overlay RenderNode guarantees a new buffer, rather than a property-only
+            // transaction that the compositor may acknowledge without latching any frame.
+            ColorDrawable patch = new ColorDrawable(0x01000000);
+            patch.setBounds(x, y, x + 1, y + 1);
+            warmup.patch = patch;
+            view.getOverlay().add(patch);
+            try (SurfaceControl.Transaction transaction = new SurfaceControl.Transaction()) {
+                setRegions.invoke(transaction, surface, regions);
+                completed.invoke(transaction, compiler, (Consumer<Object>) stats -> {
+                    try (SyncFence fence = (SyncFence) presentFence.invoke(stats)) {
+                        long latched = ((Number) latchTime.invoke(stats)).longValue();
+                        boolean hasFence = fence != null && fence.isValid();
+                        boolean signaled = hasFence && fence.await(Duration.ofSeconds(8));
+                        if (!ShaderWarmupGate.frameCompleted(hasFence, signaled))
+                            throw new IllegalStateException("Backdrop warmup draw was not presented: latch="
+                                    + latched + ", fence=" + hasFence + ", signaled=" + signaled);
+                        main.post(() -> {
+                            if (!warmup.gate.current(ticket) || !programs.current(revision)
+                                    || warmup.phase != Phase.PRESENTING || warmup.batch != batch) return;
+                            View current = warmup.view.get();
+                            if (current == null || !usable(current) || !surface.isValid()) {
+                                restoreNative(warmup);
+                                warmup.phase = Phase.WAITING_IDLE; schedule(warmup); return;
+                            }
+                            // Only a presented compositor frame can make this shader available to input.
+                            restoreNative(warmup);
+                            if (!warmup.gate.presented(ticket)) return;
+                            warmup.phase = Phase.READY;
+                            programs.publish(batch.capacity, new CompiledProgram(batch, warmup), warmup.gate, revision);
+                            trace.accept("Backdrop GPU shader precompiled while idle: capacity=" + batch.capacity
+                                    + ", latch=" + latched + ", presentFence=" + hasFence);
+                            refresh.run(); current.invalidate();
+                        });
+                    } catch (ReflectiveOperationException | RuntimeException error) { fail(warmup, error, ticket); }
+                });
+                if (!Boolean.TRUE.equals(applyOnDraw.invoke(root, transaction)))
+                    throw new IllegalStateException("Cannot attach backdrop warmup to a draw");
+            }
+            view.invalidate();
+            main.postDelayed(() -> {
+                if (warmup.gate.current(ticket) && warmup.phase == Phase.PRESENTING && warmup.batch == batch)
+                    fail(warmup, new IllegalStateException("Backdrop presentation timed out"), ticket);
+            }, 10000);
+        } catch (ReflectiveOperationException | RuntimeException error) { fail(warmup, error, ticket); }
+    }
+
+    private void fail(Warmup warmup, Throwable error) { fail(warmup, error, warmup.ticket); }
+
+    private void fail(Warmup warmup, Throwable error, long ticket) {
+        main.post(() -> {
+            if (!warmup.gate.current(ticket) || warmup.phase == Phase.FAILED) return;
+            restoreNative(warmup);
+            warmup.gate.invalidate();
+            warmup.phase = Phase.FAILED;
+            log.accept("Cannot precompile backdrop GPU shader; retaining native backgrounds", error);
+            View view = warmup.view.get(); if (view != null) view.invalidate();
+        });
+    }
+
+    private void restoreNative(Warmup warmup) {
+        clearPatch(warmup);
+        Object root = warmup.root.get();
+        if (root == null) return;
+        try (SurfaceControl.Transaction transaction = new SurfaceControl.Transaction()) {
+            SurfaceControl surface = (SurfaceControl) surfaceControl.invoke(root);
+            if (surface != null && surface.isValid()) {
+                Object[] nativeRegions = warmup.nativeRegions == null
+                        ? (Object[]) Array.newInstance(regionClass, 0) : warmup.nativeRegions;
+                setRegions.invoke(transaction, surface, nativeRegions);
+                applyOnDraw.invoke(root, transaction);
+                View view = warmup.view.get(); if (view != null) view.invalidate();
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log.accept("Cannot restore native regions after shader warmup", error);
+        }
+    }
+
+    private static void clearPatch(Warmup warmup) {
+        View view = warmup.view.get();
+        if (view != null && warmup.patch != null) view.getOverlay().remove(warmup.patch);
+        warmup.patch = null;
+    }
+
+    synchronized long sourceId(Object root, boolean media) {
+        Warmup warmup = warmups.get(root);
+        return warmup != null && warmup.phase == Phase.READY && warmup.gate.ready() ? (media ? warmup.mediaId : warmup.baseId) : 0;
+    }
+
+    private enum Phase { WAITING_IDLE, PREPARING, PRESENTING, READY, FAILED }
+
+    private static final class Warmup {
+        final WeakReference<Object> root;
+        final WeakReference<View> view;
+        final ShaderWarmupGate gate = new ShaderWarmupGate();
+        volatile Phase phase = Phase.WAITING_IDLE;
+        long ticket;
+        int capacity = MAX_TILES;
+        boolean scheduled, prewarmHost;
+        long baseId, mediaId;
+        Batch batch, prepared;
+        Drawable patch;
+        String waitingReason;
+        volatile Object[] nativeRegions;
+        Warmup(Object root, View view) { this.root = new WeakReference<>(root); this.view = new WeakReference<>(view); }
+    }
+
 
     TileBackdropBatch(ClassLoader loader, Set<Long> tileIds, Consumer<String> trace,
                       BiConsumer<String, Throwable> log) throws ReflectiveOperationException {
         this.tileIds=tileIds; this.trace=trace; this.log=log;
-        new RuntimeShader(SHADER);
         Class<?> root=loader.loadClass("android.view.ViewRootImpl");
+        Class<?> panel = loader.loadClass("com.android.systemui.shade.NotificationPanelViewController");
+        expandedFraction = panel.getDeclaredField("mExpandedFraction"); expandedFraction.setAccessible(true);
+        barState = panel.getMethod("getBarState");
+        surfaceControl = root.getMethod("getSurfaceControl");
+        setRegions = SurfaceControl.Transaction.class.getMethod("setFlymeEffectRegions", SurfaceControl.class,
+                Array.newInstance(loader.loadClass("com.android.internal.graphics.drawable.FlymeEffectDrawable$FlymeEffectRegion"), 0).getClass());
+        completed = SurfaceControl.Transaction.class.getMethod("addTransactionCompletedListener", java.util.concurrent.Executor.class, Consumer.class);
+        presentFence = loader.loadClass("android.view.SurfaceControl$TransactionStats").getMethod("getPresentFence");
+        latchTime = loader.loadClass("android.view.SurfaceControl$TransactionStats").getMethod("getLatchTimeNanos");
+        applyOnDraw = root.getMethod("applyTransactionOnDraw", SurfaceControl.Transaction.class);
         Class<?> drawable=loader.loadClass("com.android.internal.graphics.drawable.FlymeEffectDrawable");
         regionClass=loader.loadClass(drawable.getName()+"$FlymeEffectRegion");
         createEffect=root.getMethod("createFlymeEffect",String.class);
@@ -50,43 +396,62 @@ final class TileBackdropBatch {
     }
 
     synchronized Batch prepare(Object root) {
-        if(failedRoots.containsKey(root)) return null;
-        WeakReference<Batch> existing=batches.get(root);
-        Batch batch=existing==null?null:existing.get();
-        if(batch!=null) return batch;
-        try {
-            long shaderId=(Long)createEffect.invoke(root,SHADER);
-            if(shaderId==0) throw new IllegalStateException("Flyme rejected batched backdrop shader");
-            batch=new Batch(createDrawable.invoke(root,shaderId),MAX_TILES);
-            batches.put(root,new WeakReference<>(batch));
-            return batch;
-        } catch(ReflectiveOperationException|RuntimeException error) {
-            failedRoots.put(root,true);
-            log.accept("Cannot prepare batched live tile backdrop",error);
-            return null;
-        }
+        Warmup warmup = warmups.get(root);
+        return warmup != null && warmup.phase == Phase.READY && warmup.gate.ready() ? warmup.batch : null;
+    }
+
+    synchronized Object[] withoutOwned(Object[] regions) throws IllegalAccessException { return nativeOnly(regions); }
+
+    private Object[] nativeOnly(Object[] regions) throws IllegalAccessException {
+        int count = 0;
+        for (Object region : regions) if (!tileIds.contains(id.getLong(region))) count++;
+        if (count == regions.length) return regions;
+        Object[] result = (Object[]) Array.newInstance(regionClass, count);
+        int i = 0;
+        for (Object region : regions) if (!tileIds.contains(id.getLong(region))) result[i++] = region;
+        return result;
+    }
+
+    private Object[] append(Object[] original, Object extra) {
+        int count = original == null ? 0 : original.length;
+        Object[] result = (Object[]) Array.newInstance(regionClass, count + 1);
+        if (count != 0) System.arraycopy(original, 0, result, 0, count);
+        result[count] = extra;
+        return result;
     }
 
     synchronized Object[] compose(Object root,Object[] regions) throws ReflectiveOperationException {
-        WeakReference<Batch> reference=batches.get(root);
-        Batch batch=reference==null?null:reference.get();
-        if(batch==null) return regions;
+        Warmup warmup = warmups.get(root);
+        Object[] nativeRegions = nativeOnly(regions);
+        if (warmup == null) return nativeRegions;
+        warmup.nativeRegions = nativeRegions;
+        if (warmup.phase == Phase.PRESENTING) return append(nativeRegions, warmup.batch.region);
+        if (warmup.phase != Phase.READY || !warmup.gate.ready()) return nativeRegions;
+        Batch batch = warmup.batch;
         int first=-1,count=0;
         for(int i=0;i<regions.length;i++) if(tileIds.contains(id.getLong(regions[i]))) {
             if(first<0) first=i;
             count++;
         }
-        if(count<2) return regions;
+        if(count==0) return nativeRegions;
         if(count>batch.capacity) {
-            int capacity=batch.capacity;
-            while(capacity<count) capacity*=2;
-            long shaderId=(Long)createEffect.invoke(root,shader(capacity));
-            if(shaderId==0) throw new IllegalStateException("Flyme rejected enlarged backdrop union");
-            Batch replacement=new Batch(createDrawable.invoke(root,shaderId),capacity);
-
-            batch.successor=replacement;
-            batch=replacement;
-            batches.put(root,new WeakReference<>(batch));
+            // A new capacity is never compiled or first-dispatched from an interactive frame.
+            while(warmup.capacity<count) warmup.capacity*=2;
+            warmup.gate.invalidate();
+            warmup.phase=Phase.WAITING_IDLE;
+            main.post(() -> {
+                synchronized (TileBackdropBatch.this) {
+                    for (Warmup host : warmups.values()) {
+                        if (host.prewarmHost && host.capacity < warmup.capacity) {
+                            host.capacity = warmup.capacity; host.gate.invalidate(); host.phase = Phase.WAITING_IDLE;
+                            host.prepared = null;
+                            schedule(host);
+                        }
+                    }
+                }
+                schedule(warmup);
+            });
+            return nativeRegions;
         }
         batch.bounds.setEmpty();
         int slot=0;
@@ -146,9 +511,9 @@ final class TileBackdropBatch {
         final Rect bounds;
         final Map<String,Float> scalars;
         final int capacity;
+        final long shaderId;
         final float[][][] values;
         final float[][] groupBounds;
-        Batch successor;
         boolean reported;
         @SuppressWarnings("unchecked")
         Batch(Object drawable,int capacity) throws ReflectiveOperationException {
@@ -163,6 +528,7 @@ final class TileBackdropBatch {
             for(int i=0;i<capacity;i++) for(int j=0;j<18;j++) vectors.put("tile"+i+"_"+j,values[i][j]);
             // This drawable is a uniform carrier only; it never registers an extra position tracker.
             region=regionConstructor.newInstance(drawable);
+            shaderId=id.getLong(region);
         }
     }
 
